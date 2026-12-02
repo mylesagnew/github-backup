@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest commit on `main` receives fixes.
+Only the latest release and the latest commit on `main` receive fixes.
 
 ## Reporting a vulnerability
 
@@ -19,6 +19,8 @@ You can expect an acknowledgement within 5 business days.
 - Archive extraction issues (path traversal, symlink / hard-link escapes)
 - Checksum verification bypass
 - Restore writing to an unintended owner, org, or repository
+- Input validation bypass (repo/owner names from the API or an archive)
+- Files created with permissions wider than owner-only
 
 ## Out of scope
 
@@ -28,7 +30,7 @@ You can expect an acknowledgement within 5 business days.
 
 ## Hardening guidance
 
-See [Security notes](README.md#security-notes) in the README. In short: use a
+See [Security](README.md#security) and [Threat model](README.md#threat-model) in the README. In short: use a
 fine-grained, read-only token for backups, keep credential files at `chmod 600`,
 and store archives on encrypted, access-controlled storage. Archives contain
 the full history of every repository, including private ones.

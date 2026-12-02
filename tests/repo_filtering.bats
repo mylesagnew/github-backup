@@ -1,76 +1,43 @@
 #!/usr/bin/env bats
-# Tests for FILTER_REPOS behaviour in lib/restore_engine.sh.
-#
-# Runs with DRY_RUN=false so the full code path is exercised.
-# Stub functions write per-repo marker files so tests can assert which repos
-# were pushed/created without relying on subshell variable state.
+# FILTER_REPOS behaviour in lib/restore_engine.sh (live mode, stubbed GitHub).
 
 load helpers
 
 setup() {
   load_libs
-
-  export PUSH_DIR="${BATS_TMPDIR}/pushed_$$"
-  export CREATE_DIR="${BATS_TMPDIR}/created_$$"
-  mkdir -p "$PUSH_DIR" "$CREATE_DIR"
-
+  PUSHED="${TEST_DIR}/pushed"; mkdir -p "$PUSHED"
   repo_exists_on_github() { return 1; }
-  create_github_repo()    { touch "${CREATE_DIR}/$1"; }
-  push_mirror()           { touch "${PUSH_DIR}/$1"; return 0; }
-
-  source "${LIB_DIR}/restore_engine.sh"
-
-  export DRY_RUN=false
-  export MODE="push"
-  export FORCE=false
-
-  ARCHIVE="${BATS_TMPDIR}/filter-test-$$.tar.gz"
-  make_archive "$ARCHIVE" alpha beta gamma
+  create_github_repo()    { :; }
+  push_mirror()           { touch "${PUSHED}/$2"; }
+  set_default_branch()    { :; }
+  ARCHIVE="${TEST_DIR}/a.tar.gz"
+  make_archive "$ARCHIVE" test-user__alpha test-user__beta acme__gamma
 }
-
-teardown() {
-  rm -rf "$PUSH_DIR" "$CREATE_DIR"
-}
+teardown() { teardown_test_dir; }
 
 @test "empty FILTER_REPOS: all repos are pushed" {
-  export FILTER_REPOS=()
   run run_restore "$ARCHIVE"
   [ "$status" -eq 0 ]
-  [ -f "${PUSH_DIR}/alpha" ]
-  [ -f "${PUSH_DIR}/beta"  ]
-  [ -f "${PUSH_DIR}/gamma" ]
+  [ "$(ls "$PUSHED" | tr '\n' ' ')" = "alpha beta gamma " ]
 }
 
-@test "FILTER_REPOS=[alpha,gamma]: only alpha and gamma are pushed" {
-  export FILTER_REPOS=("alpha" "gamma")
+@test "FILTER_REPOS by repo name: only those repos are pushed" {
+  FILTER_REPOS=(alpha gamma)
   run run_restore "$ARCHIVE"
   [ "$status" -eq 0 ]
-  [ -f "${PUSH_DIR}/alpha"  ]
-  [ ! -f "${PUSH_DIR}/beta" ]
-  [ -f "${PUSH_DIR}/gamma"  ]
+  [ "$(ls "$PUSHED" | tr '\n' ' ')" = "alpha gamma " ]
 }
 
-@test "FILTER_REPOS=[beta]: only beta is pushed" {
-  export FILTER_REPOS=("beta")
+@test "FILTER_REPOS by archive dir name (owner__repo) also matches" {
+  FILTER_REPOS=(acme__gamma)
   run run_restore "$ARCHIVE"
   [ "$status" -eq 0 ]
-  [ ! -f "${PUSH_DIR}/alpha" ]
-  [ -f  "${PUSH_DIR}/beta"   ]
-  [ ! -f "${PUSH_DIR}/gamma" ]
+  [ "$(ls "$PUSHED")" = "gamma" ]
 }
 
-@test "FILTER_REPOS=[does-not-exist]: nothing is pushed" {
-  export FILTER_REPOS=("does-not-exist")
+@test "FILTER_REPOS with no match: nothing is pushed" {
+  FILTER_REPOS=(does-not-exist)
   run run_restore "$ARCHIVE"
   [ "$status" -eq 0 ]
-  local total_pushed
-  total_pushed=$(find "$PUSH_DIR" -type f | wc -l)
-  [ "$total_pushed" -eq 0 ]
-}
-
-@test "FILTER_REPOS=[alpha,gamma]: beta create_github_repo is not called" {
-  export FILTER_REPOS=("alpha" "gamma")
-  run run_restore "$ARCHIVE"
-  [ "$status" -eq 0 ]
-  [ ! -f "${CREATE_DIR}/beta" ]
+  [ -z "$(ls -A "$PUSHED")" ]
 }

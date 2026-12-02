@@ -1,147 +1,207 @@
 #!/usr/bin/env bash
 # lib/restore_engine.sh — core restore loop
-# Requires: GITHUB_USER, RESTORE_ROOT, MODE, FORCE, DRY_RUN,
-#           FILTER_REPOS (array), LOG_FILE, and functions from ui.sh,
-#           github_api.sh, and archive.sh.
+#
+# Inputs (globals): GITHUB_USER, RESTORE_ROOT, MODE (push|local|both),
+#   FORCE, DRY_RUN (true|false), FILTER_REPOS (array), RESTORE_OWNER
+#   (optional), LOG_FILE.
+# Needs the functions from ui.sh, archive.sh, and github_api.sh (the GitHub
+# functions can be stubbed in tests). GitHub credentials must already be set
+# up by the caller for live push/both runs.
+#
+# Sets RESTORE_WORK_DIR so the caller's EXIT trap can remove the temporary
+# extraction if the run is interrupted.
 
+RESTORE_WORK_DIR=""
+
+# run_restore <archive>
+# Returns 0 if every selected repo was restored (or skipped by design),
+# 1 if any repo failed.
 run_restore() {
   local archive="$1"
+  local total=0 skipped=0 failed=0 done_ok=0
+  local claimed=$'\n'   # newline-delimited owner/repo targets already used
 
   log "======================================================"
   log "Restore starting"
   log "Archive : ${archive}"
   log "Mode    : ${MODE}"
+  log "Force   : ${FORCE}"
   log "Dry-run : ${DRY_RUN}"
+  [[ -n "${RESTORE_OWNER:-}" ]] && log "Owner   : ${RESTORE_OWNER} (override)"
   log "======================================================"
 
-  local work_dir
-  work_dir=$(mktemp -d "${RESTORE_ROOT}/restore-XXXXXX")
-  # shellcheck disable=SC2064
-  trap "log 'Cleaning up temp dir'; rm -rf '${work_dir}'" EXIT
-
-  # Always extract into the private temp dir — needed to enumerate repos.
-  # In dry-run mode, no content is written to RESTORE_ROOT or GitHub.
-  extract_archive "$archive" "$work_dir"
-
-  if $DRY_RUN; then
-    warn "DRY-RUN: archive extracted to temp workspace only; no GitHub or local writes will occur"
+  if [[ -n "${RESTORE_OWNER:-}" ]] && ! valid_owner "$RESTORE_OWNER"; then
+    err "Invalid RESTORE_OWNER: '${RESTORE_OWNER}'"
+    return 1
   fi
 
-  # Locate repos — archive may wrap everything in one top-level directory
-  local repos_dir="$work_dir"
-  local subdirs
-  mapfile -t subdirs < <(find "$work_dir" -mindepth 1 -maxdepth 1 -type d ! -name "*.git")
-  if [[ ${#subdirs[@]} -eq 1 ]]; then
-    repos_dir="${subdirs[0]}"
-  fi
+  mkdir -p "$RESTORE_ROOT"
+  RESTORE_WORK_DIR=$(mktemp -d "${RESTORE_ROOT}/.restore-XXXXXX")
 
-  mapfile -t repo_dirs < <(find "$repos_dir" -maxdepth 1 -type d -name "*.git" | sort)
-  [[ ${#repo_dirs[@]} -gt 0 ]] || die "No bare repo directories found in archive"
+  # Always extract into the private temp dir — needed to enumerate repos. In
+  # dry-run mode nothing is written to GitHub or to RESTORE_ROOT itself.
+  extract_archive "$archive" "$RESTORE_WORK_DIR"
+  $DRY_RUN && warn "DRY-RUN: no GitHub or local writes will occur"
+
+  # The archive may wrap everything in one top-level directory
+  local repos_dir="$RESTORE_WORK_DIR" d
+  local subdirs=() repo_dirs=()
+  while IFS= read -r -d '' d; do subdirs+=("$d"); done \
+    < <(find "$RESTORE_WORK_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '*.git' -print0)
+  (( ${#subdirs[@]} == 1 )) && repos_dir="${subdirs[0]}"
+
+  while IFS= read -r -d '' d; do repo_dirs+=("$d"); done \
+    < <(find "$repos_dir" -mindepth 1 -maxdepth 1 -type d -name '*.git' -print0 | sort -z)
+  if (( ${#repo_dirs[@]} == 0 )); then
+    _restore_cleanup
+    err "No bare repository directories found in archive"
+    return 1
+  fi
 
   info "Found ${#repo_dirs[@]} repo(s) in archive"
-  echo ""
 
-  local total=0 skipped=0 failed=0 pushed=0
-
+  local repo_dir dir_name repo_name target_owner target
   for repo_dir in "${repo_dirs[@]}"; do
-    local dir_name repo_name target_owner
     dir_name=$(basename "$repo_dir" .git)
 
-    # Detect org__repo naming written by github-backup.sh for org repos
-    if [[ "$dir_name" == *"__"* ]]; then
+    # github-backup.sh writes "<owner>__<repo>.git". Older archives may hold
+    # plain "<repo>.git", which restores into GITHUB_USER.
+    if [[ "$dir_name" == *__* ]]; then
       target_owner="${dir_name%%__*}"
       repo_name="${dir_name#*__}"
     else
       target_owner="$GITHUB_USER"
       repo_name="$dir_name"
     fi
+    [[ -n "${RESTORE_OWNER:-}" ]] && target_owner="$RESTORE_OWNER"
 
-    # Apply filter list (filters on repo_name only, not owner prefix)
-    if [[ ${#FILTER_REPOS[@]} -gt 0 ]]; then
-      local match=false
-      local f
-      for f in "${FILTER_REPOS[@]}"; do
-        [[ "$f" == "$repo_name" || "$f" == "$dir_name" ]] && match=true && break
-      done
-      if ! $match; then
-        log "Skipping ${dir_name} (not selected)"
-        (( skipped++ )) || true
-        continue
-      fi
+    if ! _selected "$repo_name" "$dir_name"; then
+      log_file "Skipping ${dir_name} (not selected)"
+      skipped=$(( skipped + 1 ))
+      continue
     fi
 
-    (( total++ )) || true
+    total=$(( total + 1 ))
     printf '\n%s  ── %s %s(%d)%s\n' "$BOLD" "$dir_name" "$DIM" "$total" "$RESET"
 
-    # ── Dry-run short-circuit: enumerate only, no writes ─────────────────────
+    # Directory names come from an untrusted archive and end up in API paths
+    # and URLs, so they must match GitHub's naming rules.
+    if ! valid_repo_name "$repo_name" || { [[ "$MODE" != local ]] && ! valid_owner "$target_owner"; }; then
+      err "Skipping '${dir_name}': not a valid GitHub owner/repository name"
+      failed=$(( failed + 1 ))
+      continue
+    fi
+
+    # With RESTORE_OWNER, two source repos can map to one target; never let
+    # the second silently overwrite the first.
+    target="${target_owner}/${repo_name}"
+    if [[ "$MODE" != local && "$claimed" == *$'\n'"${target}"$'\n'* ]]; then
+      err "Skipping '${dir_name}': ${target} was already restored from another repo in this run"
+      failed=$(( failed + 1 ))
+      continue
+    fi
+    claimed+="${target}"$'\n'
+
     if $DRY_RUN; then
       case "$MODE" in
         local) warn "[DRY-RUN] would copy ${dir_name} → ${RESTORE_ROOT}/${dir_name}.git" ;;
-        push)  warn "[DRY-RUN] would push ${dir_name} → github.com/${target_owner}/${repo_name}" ;;
-        both)  warn "[DRY-RUN] would push ${dir_name} → github.com/${target_owner}/${repo_name} and copy locally" ;;
+        push)  warn "[DRY-RUN] would push ${dir_name} → ${target}" ;;
+        both)  warn "[DRY-RUN] would push ${dir_name} → ${target} and copy locally" ;;
       esac
-      (( pushed++ )) || true
+      done_ok=$(( done_ok + 1 ))
       continue
     fi
 
-    # ── Local-only mode ───────────────────────────────────────────────────────
-    if [[ "$MODE" == "local" ]]; then
-      local dest="${RESTORE_ROOT}/${dir_name}.git"
-      copy_mirror "$repo_dir" "$dest"
-      success "Saved to ${dest}"
-      info "Clone with: git clone ${dest}"
-      continue
-    fi
-
-    # ── Push (or both) mode ───────────────────────────────────────────────────
-    if repo_exists_on_github "$repo_name"; then
-      if ! $FORCE; then
-        warn "${repo_name} already exists on GitHub — skipping (enable force-push to overwrite)"
-        (( skipped++ )) || true
-        if [[ "$MODE" == "both" ]]; then
-          _save_local "$dir_name" "$repo_dir"
-        fi
-        continue
+    if [[ "$MODE" == local ]]; then
+      if _save_local "$dir_name" "$repo_dir"; then
+        done_ok=$(( done_ok + 1 ))
+      else
+        failed=$(( failed + 1 ))
       fi
-      warn "${repo_name} already exists — force-pushing"
-    else
-      create_github_repo "$repo_name"
+      continue
     fi
 
-    if push_mirror "$repo_name" "$repo_dir" "$target_owner"; then
-      success "Pushed ${repo_name}"
-      (( pushed++ )) || true
+    # ── push / both ──────────────────────────────────────────────────────────
+    local exists_rc=0 created=false
+    repo_exists_on_github "$target_owner" "$repo_name" || exists_rc=$?
+    case "$exists_rc" in
+      0)
+        if ! $FORCE; then
+          warn "${target} already exists on GitHub — skipping (use force to overwrite)"
+          skipped=$(( skipped + 1 ))
+          [[ "$MODE" == both ]] && { _save_local "$dir_name" "$repo_dir" || failed=$(( failed + 1 )); }
+          continue
+        fi
+        warn "${target} already exists — force-pushing (remote branches/tags not in the backup will be deleted)"
+        ;;
+      1)
+        if ! create_github_repo "$target_owner" "$repo_name"; then
+          failed=$(( failed + 1 ))
+          continue
+        fi
+        created=true
+        ;;
+      *)
+        err "Could not check whether ${target} exists — skipping"
+        failed=$(( failed + 1 ))
+        continue
+        ;;
+    esac
+
+    if push_mirror "$target_owner" "$repo_name" "$repo_dir" "$FORCE"; then
+      success "Pushed ${target}"
+      $created && set_default_branch "$target_owner" "$repo_name" "$repo_dir"
+      done_ok=$(( done_ok + 1 ))
     else
-      err "Push failed for ${repo_name}"
-      (( failed++ )) || true
+      err "Push failed for ${target} — see ${LOG_FILE}"
+      failed=$(( failed + 1 ))
     fi
 
-    [[ "$MODE" == "both" ]] && _save_local "$dir_name" "$repo_dir"
+    [[ "$MODE" == both ]] && { _save_local "$dir_name" "$repo_dir" || failed=$(( failed + 1 )); }
   done
 
-  _print_summary "$total" "$pushed" "$skipped" "$failed"
-  log "Restore complete — processed=${total} pushed=${pushed} skipped=${skipped} failed=${failed}"
+  _restore_cleanup
+  _print_summary "$total" "$done_ok" "$skipped" "$failed"
+  log "Restore complete — processed=${total} ok=${done_ok} skipped=${skipped} failed=${failed}"
+  (( failed == 0 ))
+}
+
+# _selected <repo_name> <dir_name> — true when FILTER_REPOS is empty or
+# contains either name.
+_selected() {
+  (( ${#FILTER_REPOS[@]} == 0 )) && return 0
+  local f
+  for f in ${FILTER_REPOS[@]+"${FILTER_REPOS[@]}"}; do
+    [[ "$f" == "$1" || "$f" == "$2" ]] && return 0
+  done
+  return 1
 }
 
 _save_local() {
-  local dir_name="$1" repo_dir="$2"
-  local dest="${RESTORE_ROOT}/${dir_name}.git"
-  copy_mirror "$repo_dir" "$dest"
-  info "Bare mirror saved to ${dest}"
+  local dir_name="$1" repo_dir="$2" dest
+  dest="${RESTORE_ROOT}/${dir_name}.git"
+  copy_mirror "$repo_dir" "$dest" || return 1
+  success "Bare mirror saved to ${dest}"
+  info "Clone with: git clone ${dest}"
+}
+
+_restore_cleanup() {
+  [[ -n "$RESTORE_WORK_DIR" ]] && rm -rf "$RESTORE_WORK_DIR"
+  RESTORE_WORK_DIR=""
 }
 
 _print_summary() {
-  local total="$1" pushed="$2" skipped="$3" failed="$4"
+  local total="$1" ok="$2" skipped="$3" failed="$4"
   echo ""
   hr
   printf '%s  Restore Complete%s\n\n' "$BOLD" "$RESET"
   printf '  %sTotal processed :%s %d\n' "$DIM"    "$RESET" "$total"
-  printf '  %sPushed          :%s %d\n' "$GREEN"  "$RESET" "$pushed"
+  printf '  %sRestored        :%s %d\n' "$GREEN"  "$RESET" "$ok"
   printf '  %sSkipped         :%s %d\n' "$YELLOW" "$RESET" "$skipped"
-  if [[ "$failed" -gt 0 ]]; then
+  if (( failed > 0 )); then
     printf '  %sFailed          :%s %d\n' "$RED" "$RESET" "$failed"
   else
-    printf '  %sFailed          :%s 0\n'  "$DIM" "$RESET"
+    printf '  %sFailed          :%s 0\n' "$DIM" "$RESET"
   fi
   printf '  %sLog             :%s %s\n' "$DIM" "$RESET" "$LOG_FILE"
   hr

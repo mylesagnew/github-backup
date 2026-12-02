@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Default to read-only; jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every action is pinned to a full commit SHA (tags can be moved).
+# Dependabot (.github/dependabot.yml) proposes updates.
+jobs:
+  lint:
+    name: Lint (ShellCheck + actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck --version
+
+      - name: ShellCheck (scripts, libraries, tests, fixtures)
+        run: |
+          shellcheck github-backup.sh github-restore.sh lib/*.sh \
+            tests/helpers.bash tests/fixtures/bin/curl tests/*.bats
+
+      - name: Bash syntax check
+        run: for f in github-backup.sh github-restore.sh lib/*.sh; do bash -n "$f"; done
+
+      - name: actionlint
+        run: |
+          # Version-pinned and verified through the Go module checksum database
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color
+
+  test:
+    name: Bats (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux: bash 5 + GNU tar. macOS: bash 3.2 + bsdtar. Both are supported.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install Bats (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bats
+
+      - name: Install Bats (macOS)
+        if: runner.os == 'macOS'
+        run: brew install bats-core
+
+      - name: Run test suite
+        run: |
+          bash --version | head -1
+          tar --version | head -1
+          bats --print-output-on-failure --timing tests/
+
+  shellcheck-sarif:
+    name: ShellCheck → code scanning
+    # Fork PRs get a read-only token and cannot upload results.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+
+      - name: Run ShellCheck and convert to SARIF
+        run: |
+          # Reporting only: the lint job is the gate. --severity=style keeps
+          # every finding so code scanning shows the full picture.
+          shellcheck -f json1 --severity=style \
+            github-backup.sh github-restore.sh lib/*.sh > shellcheck.json || true
+          jq -f .github/shellcheck-sarif.jq shellcheck.json > shellcheck.sarif
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          sarif_file: shellcheck.sarif
+          category: shellcheck

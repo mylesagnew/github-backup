@@ -1,55 +1,50 @@
 #!/usr/bin/env bats
-# Tests for lib/archive.sh — list_archive_repos()
+# lib/archive.sh — list_archive_repos()
 
 load helpers
 
-setup() { load_libs; }
+setup()    { load_libs; }
+teardown() { teardown_test_dir; }
 
 @test "list_archive_repos returns all repo names from a valid archive" {
-  local archive="${BATS_TMPDIR}/multi.tar.gz"
-  make_archive "$archive" alpha beta gamma
-
-  run list_archive_repos "$archive"
+  make_archive "${TEST_DIR}/a.tar.gz" alpha beta gamma
+  run list_archive_repos "${TEST_DIR}/a.tar.gz"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"alpha"* ]]
-  [[ "$output" == *"beta"*  ]]
-  [[ "$output" == *"gamma"* ]]
+  [ "$output" = $'alpha\nbeta\ngamma' ]
 }
 
-@test "list_archive_repos returns names without .git suffix" {
-  local archive="${BATS_TMPDIR}/nosuffix.tar.gz"
-  make_archive "$archive" my-repo
-
-  run list_archive_repos "$archive"
+@test "list_archive_repos strips the .git suffix and keeps owner prefixes" {
+  make_archive "${TEST_DIR}/a.tar.gz" acme__tool
+  run list_archive_repos "${TEST_DIR}/a.tar.gz"
   [ "$status" -eq 0 ]
-  [[ "$output" == "my-repo" ]]
-  [[ "$output" != *".git"* ]]
+  [ "$output" = "acme__tool" ]
 }
 
 @test "list_archive_repos output is sorted" {
-  local archive="${BATS_TMPDIR}/sorted.tar.gz"
-  make_archive "$archive" zebra apple mango
+  make_archive "${TEST_DIR}/a.tar.gz" zebra apple mango
+  run list_archive_repos "${TEST_DIR}/a.tar.gz"
+  [ "$output" = $'apple\nmango\nzebra' ]
+}
 
-  run list_archive_repos "$archive"
-  [ "$status" -eq 0 ]
-  local sorted; sorted=$(echo "$output" | sort)
-  [ "$output" = "$sorted" ]
+@test "list_archive_repos finds repos inside one wrapper directory" {
+  local tmp="${TEST_DIR}/wrap"
+  mkdir -p "${tmp}/backup"
+  git init --bare --quiet "${tmp}/backup/inner.git"
+  tar -czf "${TEST_DIR}/a.tar.gz" -C "$tmp" backup
+  run list_archive_repos "${TEST_DIR}/a.tar.gz"
+  [ "$output" = "inner" ]
 }
 
 @test "list_archive_repos returns nothing for an empty archive" {
-  local archive="${BATS_TMPDIR}/empty.tar.gz"
-  tar -czf "$archive" -T /dev/null
-
-  run list_archive_repos "$archive"
+  mkdir "${TEST_DIR}/empty"
+  tar -czf "${TEST_DIR}/a.tar.gz" -C "${TEST_DIR}/empty" .
+  run list_archive_repos "${TEST_DIR}/a.tar.gz"
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
 
-@test "list_archive_repos handles single repo" {
-  local archive="${BATS_TMPDIR}/single.tar.gz"
-  make_archive "$archive" only-repo
-
-  run list_archive_repos "$archive"
-  [ "$status" -eq 0 ]
-  [ "$output" = "only-repo" ]
+@test "list_archive_repos fails on an unreadable archive" {
+  echo "not an archive" >"${TEST_DIR}/bad.tar.gz"
+  run list_archive_repos "${TEST_DIR}/bad.tar.gz"
+  [ "$status" -ne 0 ]
 }

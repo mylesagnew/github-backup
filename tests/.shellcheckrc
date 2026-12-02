@@ -1,0 +1,5 @@
+external-sources=true
+# Bats tests define stub functions that are invoked indirectly by the code
+# under test, and set globals (MODE, FILTER_REPOS, ...) that the sourced
+# libraries read. ShellCheck cannot see either relationship.
+disable=SC2329,SC2034,SC1091,SC2012
