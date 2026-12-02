@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Fake curl for the test suite. Never touches the network.
+#
+# Serves canned responses from $FAKE_API_DIR, keyed by "<METHOD>_<path?query>"
+# with every non-alphanumeric character replaced by "_":
+#   <slug>.status   HTTP status code (missing file → 404)
+#   <slug>.json     response body
+#   <slug>.headers  extra response headers (optional)
+# Every request is appended to $FAKE_API_DIR/requests.log, with "auth=ok" when
+# the Authorization header was supplied from a file (-H @file), never argv.
+set -euo pipefail
+
+out=/dev/null hdr=/dev/null url="" method=GET auth=missing data=""
+while (( $# > 0 )); do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    -D) hdr="$2"; shift ;;
+    -X) method="$2"; shift ;;
+    -H)
+      if [[ "$2" == @* ]] && grep -q '^Authorization: Bearer ' "${2#@}"; then auth=ok; fi
+      [[ "$2" == Authorization:* ]] && auth=argv-leak
+      shift ;;
+    --data-binary) data="$2"; shift ;;
+    -w|--connect-timeout|--max-time) shift ;;
+    http://*|https://*) url="$1" ;;
+  esac
+  shift
+done
+
+path="/${url#*://*/}"
+slug=$(printf '%s_%s' "$method" "${path#/}" | tr -c 'A-Za-z0-9\n' '_')
+printf '%s %s auth=%s data=%s\n' "$method" "$path" "$auth" "$data" >>"${FAKE_API_DIR}/requests.log"
+
+status=404
+[[ -f "${FAKE_API_DIR}/${slug}.status" ]] && status=$(cat "${FAKE_API_DIR}/${slug}.status")
+{
+  printf 'HTTP/2 %s\r\n' "$status"
+  [[ -f "${FAKE_API_DIR}/${slug}.headers" ]] && cat "${FAKE_API_DIR}/${slug}.headers"
+  printf '\r\n'
+} >"$hdr"
+if [[ -f "${FAKE_API_DIR}/${slug}.json" ]]; then cat "${FAKE_API_DIR}/${slug}.json" >"$out"; else printf '{"message":"Not Found"}' >"$out"; fi
+printf '%s' "$status"
